@@ -6,6 +6,9 @@ two things directly, with no other device or service involved:
 
 - an AC dimmer controlling a fan's speed
 - an RGB LED strip's color, via MQTT to a Tasmota-flashed controller
+- a second, local WS2815 addressable RGB strip (40 LEDs) wired directly to
+  this ESP32's GPIO - same HR-zone coloring, plus wipe/chase transitions
+  and boot-time status effects, with no WiFi/MQTT dependency
 
 > [!WARNING]
 > This module switches **mains voltage (AC)** directly. Incorrect wiring
@@ -36,15 +39,37 @@ two things directly, with no other device or service involved:
   drives the fan at a fixed fallback speed (`FAN_NO_HRM_SPEED`); once a
   strap connects, the BPM curve takes over completely (including idling
   the fan off at low BPM) and the switch can only turn the fan off, not
-  override the curve upward. Defaults to ON, so the fan works normally if
-  it's never configured - see "Home Assistant" below.
-- **RGB LED**: published over MQTT to a Tasmota RGB controller
-  (`MQTT_ENABLE_ALL_TOPIC` / `MQTT_DIMMER_TOPIC` / `MQTT_BASE_COLOR_TOPIC`
-  in `config.h`), colored by heart-rate zone (`HR_ZONE1_MIN`..`HR_ZONE5_MIN`
-  in `config.h`): grey at rest, then blue/green/yellow/orange/tomato for
-  zones 1-5. The LED stays on (grey) whenever the strap is connected, even
-  at rest, and only publishes when the color actually changes, to avoid
-  spamming MQTT on every BLE notification (arrives roughly once a second).
+  override the curve upward. Defaults OFF on every boot/reboot - since the
+  command isn't retained (see "Home Assistant" below), an unexpected
+  reboot can't silently turn the fan back on; it needs an explicit ON from
+  Home Assistant afterwards.
+- **RGB LED (Tasmota, via MQTT)**: published over MQTT to a Tasmota RGB
+  controller (`MQTT_ENABLE_ALL_TOPIC` / `MQTT_DIMMER_TOPIC` /
+  `MQTT_BASE_COLOR_TOPIC` in `config.h`), colored by heart-rate zone
+  (`HR_ZONE1_MIN`..`HR_ZONE5_MIN` in `config.h`): grey at rest, then
+  blue/green/yellow/orange/tomato for zones 1-5. `HRM_HYSTERESIS_BPM` (the
+  same value used for the fan) keeps the zone from flickering between two
+  colors when BPM hovers right at a boundary. The LED stays on (grey)
+  whenever the strap is connected, even at rest, and only publishes when
+  the color actually changes, to avoid spamming MQTT on every BLE
+  notification (arrives roughly once a second).
+- **RGB LED (local WS2815 strip)**: a second, independently addressable
+  strip ([src/led_strip.cpp](src/led_strip.cpp)) wired directly to this
+  ESP32's `LED_STRIP_PIN` - same HR-zone coloring as the Tasmota LED above,
+  computed locally, so it keeps working even with no WiFi/MQTT at all. On
+  every zone (or connect/disconnect) color change, it wipes the new color
+  in from both ends toward the center over `LED_STRIP_TRANSITION_MS`,
+  instead of snapping instantly.
+  During boot it also shows status effects instead of HR-zone color: a
+  blue theater chase while connecting to WiFi, a brief green/red flash for
+  the result, an amber breathing pulse while searching for the HRM strap,
+  and a one-shot rainbow swirl the moment it's found - after which it hands
+  off to normal HR-zone coloring for the rest of that session (later
+  disconnects/reconnects don't replay the boot effects). If nothing is
+  found within `LED_STRIP_SEARCH_TIMEOUT_MS`, the searching pulse just
+  turns off - BLE scanning itself keeps running in the background
+  regardless, so the strip still lights up correctly whenever the strap is
+  eventually found.
 - **Safety**: the remote switch is the fan's kill switch - turning it off
   always forces the fan off immediately, regardless of HRM/BPM state. With
   the switch ON, BPM below `HRM_MIN_BPM` (once a strap is connected) also
@@ -60,8 +85,9 @@ two things directly, with no other device or service involved:
   the strap is disconnected/stale, rather than freezing on the last
   reading), and logged to the serial monitor every 2 seconds. WiFi is
   retried in the background if unavailable at boot or dropped later; the
-  fan keeps working regardless (BLE control is independent of it), but the
-  RGB LED needs it since Tasmota only speaks MQTT.
+  fan keeps working regardless (BLE control is independent of it), and so
+  does the local WS2815 strip; only the Tasmota RGB LED needs WiFi, since
+  Tasmota only speaks MQTT.
 
 ## Wiring (ESP32-WROOM <-> RobotDyn AC Dimmer module)
 
@@ -74,6 +100,19 @@ two things directly, with no other device or service involved:
 
 The fan is wired to the dimmer module's AC load output in series with mains,
 exactly as the module's own documentation describes.
+
+## Wiring (ESP32-WROOM <-> WS2815 addressable RGB strip)
+
+| ESP32 pin     | Strip pin |
+|---------------|-----------|
+| GPIO25 (D25)  | DIN (data)|
+| GND           | GND (common with the strip's power supply) |
+
+The strip's own 5V/12V power comes from its own supply, not the ESP32 - only
+the data line and a common ground are shared. If the strip runs 5V logic and
+sits more than a few cm from the ESP32, add a level shifter (e.g. 74AHCT125)
+on the data line; WS2815 strips are commonly finicky about a 3.3V data
+signal over any real cable length.
 
 ## Status LEDs (onboard, not the RGB strip)
 
@@ -92,7 +131,8 @@ GPIO -> resistor -> anode -> cathode -> GND):
 and fill in:
 
 - `WIFI_SSID`/`WIFI_PASSWORD` and `MQTT_HOST`/`MQTT_LOGIN`/`MQTT_PASSWORD` -
-  required for the RGB LED, optional for the fan
+  required for the Tasmota RGB LED, optional for the fan and the local
+  WS2815 strip
 - `HRM_MAC_ADDRESS` once you know your strap's BLE address (optional but
   recommended - leave empty to accept the first Heart Rate Service found)
 - `HRM_BASE_SPEED`/`HRM_MIN_BPM`/`HRM_MAX_BPM`/`HRM_MAX_SPEED`/
@@ -102,6 +142,11 @@ and fill in:
   no strap is connected yet
 - `HR_ZONE1_MIN`..`HR_ZONE5_MIN` - your actual HR zone boundaries, for the
   LED color
+- `LED_STRIP_PIN`/`LED_STRIP_NUM_LEDS`/`LED_STRIP_BRIGHTNESS`/
+  `LED_STRIP_TRANSITION_MS` - local WS2815 strip wiring, LED count,
+  brightness, and how long the wipe/chase transition takes
+- `LED_STRIP_SEARCH_TIMEOUT_MS` - how long the "searching for HRM" pulse
+  stays on before giving up and turning off (search keeps running either way)
 
 ## Build & flash
 
@@ -129,7 +174,7 @@ mqtt:
       payload_on: "ON"
       payload_off: "OFF"
       optimistic: false
-      retain: false # don't persist OFF - the fan must default ON if HA goes unused
+      retain: false # don't persist the command - the ESP32 always boots to its own OFF default regardless
 
   sensor:
     - name: "Fan Dimmer BPM"
@@ -151,9 +196,9 @@ mqtt:
 
 Then reload MQTT (or restart Home Assistant). The switch is
 non-optimistic - it only flips once the ESP32 confirms the change on
-`stat/FanDimmer/power` - and its command isn't retained, so a reboot with
-Home Assistant unavailable/unconfigured always leaves the fan on its
-normal BPM-driven behavior rather than stuck off.
+`stat/FanDimmer/power` - and its command isn't retained, so every ESP32
+reboot (including an unexpected one) comes back up OFF regardless of
+whatever Home Assistant last sent, requiring an explicit ON afterwards.
 
 ## Known issues & tuning
 

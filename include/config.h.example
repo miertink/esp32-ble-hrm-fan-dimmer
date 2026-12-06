@@ -57,6 +57,19 @@
 #define DIMMER_OUTPUT_PIN 26 // TRIAC gate (PSM) pin
 #define DIMMER_ZC_PIN 27     // Zero-cross detection pin (must support interrupts)
 
+// Local WS2815 addressable RGB strip - wired directly to this ESP32 (data pin only, through
+// a level shifter if the strip runs 5V/12V logic), independent of WiFi/MQTT. Runs alongside
+// the Tasmota/MQTT RGB LED above, colored by the same HR zones with a wipe/chase transition
+// between colors, plus boot-time status effects (WiFi connecting/result, HRM search/found -
+// see led_strip.cpp).
+#define LED_STRIP_PIN 25          // Data pin (WS2815 DIN)
+#define LED_STRIP_NUM_LEDS 40
+#define LED_STRIP_BRIGHTNESS 150  // 0-255
+#define LED_STRIP_TRANSITION_MS 800 // Duration of the wipe/chase effect on zone color change
+// After this long searching for the HRM strap with nothing found, the "searching" pulse
+// turns off (BLE scanning itself keeps running in the background regardless).
+#define LED_STRIP_SEARCH_TIMEOUT_MS 180000
+
 // Status LEDs (active HIGH: GPIO -> resistor -> LED anode -> cathode -> GND)
 #define STATUS_LED_PIN 32 // Blinks while scanning/connecting to the HRM strap, solid ON once connected
 #define FAN_LED_PIN 33    // Blinks at a rate proportional to the fan speed

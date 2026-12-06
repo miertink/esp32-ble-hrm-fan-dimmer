@@ -6,6 +6,7 @@
 
 #include "ble_hrm.h"
 #include "config.h"
+#include "led_strip.h"
 #include "zc_diag.h"
 
 WiFiClient wifiClient;
@@ -19,8 +20,11 @@ uint8_t fanSpeedPercent = 0;
 bool fanEnabled = false;
 uint8_t fanAppliedPercent = 0;
 
-// Master on/off override for Home Assistant; defaults ON so the fan works without it.
-bool fanRemoteEnabled = true;
+// Master on/off override for Home Assistant; defaults OFF on every boot/reboot - the
+// command topic isn't retained (see config.h), so a reboot never remembers the last ON
+// state either way. Defaulting OFF means an unexpected reboot doesn't silently turn the
+// fan back on; it requires an explicit ON from Home Assistant after that.
+bool fanRemoteEnabled = false;
 
 const unsigned long STATUS_BLINK_INTERVAL_MS = 400;
 unsigned long lastStatusToggle = 0;
@@ -33,6 +37,11 @@ bool fanLedState = false;
 
 bool ledEnabled = false;
 char lastPublishedColor[8] = "";
+
+// True once the local WS2815 strip has shown its one-time "HRM found" boot effect.
+bool hrmBootAnnounced = false;
+unsigned long ledSearchStartMs = 0;
+bool ledSearchTimedOut = false;
 
 unsigned long lastWifiRetry = 0;
 const unsigned long WIFI_RETRY_INTERVAL_MS = 10000;
@@ -61,22 +70,35 @@ int computeFanTargetFromBpm(int bpm) {
     return (int) roundf(HRM_BASE_SPEED + ratio * (HRM_MAX_SPEED - HRM_BASE_SPEED));
 }
 
+const int HR_ZONE_MINS[] = {HR_ZONE1_MIN, HR_ZONE2_MIN, HR_ZONE3_MIN, HR_ZONE4_MIN, HR_ZONE5_MIN};
+const int HR_ZONE_COUNT = 6; // resting + Z1..Z5
+const char *HR_ZONE_COLORS[HR_ZONE_COUNT] = {"D3D3D3", "0000FF", "00FF00", "FFFF00", "FFA500", "FF6347"};
+const char *HR_ZONE_LABELS[HR_ZONE_COUNT] = {"resting", "Z1", "Z2", "Z3", "Z4", "Z5"};
+
+int currentHrZone = 0;
+
+// Hysteresis around each zone boundary, same idea and margin as the fan's HRM_MIN_BPM
+// hysteresis above - keeps the LED/strip from flickering between two zone colors when BPM
+// hovers right at a boundary. Idempotent for a given bpm, so it's safe to call from every
+// site that needs the current zone (computeHrZoneColor(), hrZoneLabel()) without any
+// ordering dependency between them.
+void updateHrZone(int bpm) {
+    while (currentHrZone < HR_ZONE_COUNT - 1 && bpm >= HR_ZONE_MINS[currentHrZone] + HRM_HYSTERESIS_BPM) {
+        currentHrZone++;
+    }
+    while (currentHrZone > 0 && bpm < HR_ZONE_MINS[currentHrZone - 1] - HRM_HYSTERESIS_BPM) {
+        currentHrZone--;
+    }
+}
+
 const char *computeHrZoneColor(int bpm) {
-    if (bpm < HR_ZONE1_MIN) return "D3D3D3"; // resting - Light Grey
-    if (bpm < HR_ZONE2_MIN) return "0000FF"; // Z1 - Blue
-    if (bpm < HR_ZONE3_MIN) return "00FF00"; // Z2 - Green
-    if (bpm < HR_ZONE4_MIN) return "FFFF00"; // Z3 - Yellow
-    if (bpm < HR_ZONE5_MIN) return "FFA500"; // Z4 - Orange
-    return "FF6347";                         // Z5 - Tomato
+    updateHrZone(bpm);
+    return HR_ZONE_COLORS[currentHrZone];
 }
 
 const char *hrZoneLabel(int bpm) {
-    if (bpm < HR_ZONE1_MIN) return "resting";
-    if (bpm < HR_ZONE2_MIN) return "Z1";
-    if (bpm < HR_ZONE3_MIN) return "Z2";
-    if (bpm < HR_ZONE4_MIN) return "Z3";
-    if (bpm < HR_ZONE5_MIN) return "Z4";
-    return "Z5";
+    updateHrZone(bpm);
+    return HR_ZONE_LABELS[currentHrZone];
 }
 
 void updateStatusLed() {
@@ -170,6 +192,38 @@ void updateLed() {
     }
 }
 
+// Local WS2815 strip: same HR zone coloring as updateLed() above, but wired directly to
+// this ESP32 - no WiFi/MQTT needed, so it keeps working even if the network is down. Shows
+// an amber "searching" pulse until the strap is found for the first time after boot (see
+// ledStripBootHrmFound()), then hands off to normal zone coloring for good - later
+// disconnects/reconnects just go through the normal off/on-target path below, not the boot
+// effect again. If nothing is found within LED_STRIP_SEARCH_TIMEOUT_MS, the pulse just turns
+// off (BLE scanning itself, via hrmLoop(), keeps running regardless) - HRM found still wins
+// whenever it happens, timeout or not.
+void updateLocalLedStrip() {
+    if (!hrmBootAnnounced) {
+        if (hrmIsConnected()) {
+            ledStripBootHrmFound();
+            hrmBootAnnounced = true;
+            return;
+        }
+        if (ledSearchStartMs == 0) {
+            ledSearchStartMs = millis();
+        }
+        if (!ledSearchTimedOut && millis() - ledSearchStartMs >= LED_STRIP_SEARCH_TIMEOUT_MS) {
+            ledSearchTimedOut = true;
+            ledStripOff();
+            Serial.println("LED search timeout - strip OFF, still scanning for HRM in the background");
+        }
+        if (!ledSearchTimedOut) {
+            ledStripBootScanningHrm();
+        }
+        return;
+    }
+    ledStripSetTargetHex(hrmHealthy() ? computeHrZoneColor(currentBpm()) : "000000");
+    ledStripLoop();
+}
+
 void publishFanPowerState() {
     if (!mqttClient.connected()) {
         return;
@@ -196,10 +250,13 @@ void connectWifi() {
     Serial.printf("Connecting to WiFi %s", WIFI_SSID);
     unsigned long start = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - start < 10000) {
+        ledStripBootWifiConnecting();
         delay(500);
         Serial.print(".");
     }
-    if (WiFi.status() == WL_CONNECTED) {
+    bool connected = WiFi.status() == WL_CONNECTED;
+    ledStripBootWifiResult(connected);
+    if (connected) {
         Serial.printf("\nWiFi connected, IP: %s\n", WiFi.localIP().toString().c_str());
     } else {
         Serial.println("\nWiFi connect timed out - will keep retrying in the background");
@@ -243,6 +300,8 @@ void setup() {
     fanDimmer.begin(NORMAL_MODE, OFF);
     fanDimmer.setPower(0);
 
+    ledStripBegin();
+
     hrmBegin();
 
     connectWifi();
@@ -254,6 +313,7 @@ void setup() {
 void loop() {
     hrmLoop();
     updateFanFromHrm();
+    updateLocalLedStrip();
 
     if (WiFi.status() != WL_CONNECTED) {
         unsigned long now = millis();
